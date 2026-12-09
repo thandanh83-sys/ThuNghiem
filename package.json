@@ -1,0 +1,13 @@
+{
+  "name": "van-hien",
+  "version": "1.3.2",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "node server.js",
+    "build": "echo 'OK'"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
