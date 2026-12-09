@@ -1,0 +1,57 @@
+name: Validate Data
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_run:
+    workflows: ["Auto Update Manifests"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Check Python tool syntax
+        run: python -m py_compile tools/*.py
+
+      - name: Run read-only detail structure audit
+        run: python tools/normalize_all.py
+
+      - name: Run read-only metadata audit
+        run: python tools/enrich_metadata.py
+
+      - name: Run read-only content audit
+        run: python tools/auto_fill_content.py
+
+      - name: Run data integrity validation
+        run: python tools/validate_data.py
+
+      - name: Verify generated data-system map is current
+        if: hashFiles('data/manifests/system-map.json') != ''
+        run: python tools/build_data_map.py --check
+
+      - name: Verify repository-wide file and path map is current
+        # A push also starts Auto Update Manifests. Check the generated map only
+        # after that workflow has completed, avoiding a race against its commit.
+        if: |
+          (github.event_name == 'workflow_run' ||
+           github.event_name == 'workflow_dispatch' ||
+           github.event_name == 'pull_request') &&
+          hashFiles('docs/repository-file-map.json') != ''
+        run: python tools/build_repository_map.py --check --strict

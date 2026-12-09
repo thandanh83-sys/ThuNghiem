@@ -1,0 +1,255 @@
+# =====================================================================
+# VĂN ĐẠO ENGINE - GITHUB ACTION: TỰ ĐỘNG CẬP NHẬT MANIFESTS
+# Tên file: .github/workflows/auto-update-manifests.yml
+# Version: 3.0.0 (Defensive Scan + Regression Guard + Summary)
+# =====================================================================
+name: Auto Update Manifests
+
+on:
+  push:
+    paths:
+      - '**'
+      - 'js/**'
+      - 'css/**'
+      - 'assets/**'
+      - 'data/**'
+      - 'data/tac-gia/**'
+      - 'data/tac-pham/**'
+      - 'data/tu-dien/**'
+      - 'data/contemplative-prompts.json'
+      - 'data/manifests/index.json'
+      - 'data/manifests/node-*.json'
+      - 'tools/update_manifests.py'
+      - 'tools/build_data_map.py'
+      - '.github/workflows/auto-update-manifests.yml'
+      - 'sw.js'
+      # Exclude generated outputs so the bot commit does not retrigger itself.
+      - '!data/manifests/static-assets.json'
+      - '!data/manifests/data-version.json'
+      - '!data/manifests/system-map.json'
+      - '!docs/repository-file-map.json'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Chế độ Dry-run (chỉ xem, không ghi file)'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+
+concurrency:
+  group: git-push-group
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  PYTHON_VERSION: '3.10'
+  SCRIPT_PATH: 'tools/update_manifests.py'
+  STATIC_MANIFEST: 'data/manifests/static-assets.json'
+  DATA_VERSION_MANIFEST: 'data/manifests/data-version.json'
+
+jobs:
+  update-manifests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: '1. Checkout code'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: '2. Set up Python'
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: '3. Verify environment'
+        run: |
+          echo "=== Thông tin môi trường ==="
+          python --version
+          echo "Commit SHA: ${{ github.sha }}"
+          echo "=== Files trong js/ai/nlp/ ==="
+          ls -la js/ai/nlp/ || echo "⚠️ Chưa có js/ai/nlp/"
+
+      - name: '4. Check Python syntax'
+        run: |
+          python -m py_compile "${{ env.SCRIPT_PATH }}"
+          echo "✅ Cú pháp hợp lệ."
+
+      - name: '5. Generate static and revision manifests'
+        id: run-script
+        run: |
+          DRY_RUN="${{ github.event.inputs.dry_run || 'false' }}"
+          if [ "$DRY_RUN" = "true" ]; then
+            python "${{ env.SCRIPT_PATH }}" --dry-run --verbose
+          else
+            python "${{ env.SCRIPT_PATH }}" --verbose
+          fi
+
+      - name: '6. Rebuild data-system map from finalized manifests'
+        run: |
+          python -m py_compile tools/build_data_map.py
+          if [ "${{ github.event.inputs.dry_run || 'false' }}" = "true" ]; then
+            python tools/build_data_map.py --check || echo "Map will be regenerated outside dry-run."
+          else
+            python tools/build_data_map.py
+            # Refresh the Git blob token for the newly generated system map.
+            python "${{ env.SCRIPT_PATH }}" --verbose
+            # The second manifest pass changes hash values, not the path graph.
+            python tools/build_data_map.py --check
+            python -m py_compile tools/build_repository_map.py
+            python tools/build_repository_map.py --strict
+            python tools/build_repository_map.py --check --strict
+          fi
+
+      - name: '7. Verify manifest output (Regression Guard)'
+        if: github.event.inputs.dry_run != 'true'
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          STATIC = Path("data/manifests/static-assets.json")
+          DATA_VERSION = Path("data/manifests/data-version.json")
+          SYSTEM_MAP = Path("data/manifests/system-map.json")
+
+          if not STATIC.exists() or not DATA_VERSION.exists() or not SYSTEM_MAP.exists():
+              sys.exit("❌ THIẾU FILE MANIFEST")
+
+          try:
+              static_data = json.loads(STATIC.read_text(encoding="utf-8"))
+              version_data = json.loads(DATA_VERSION.read_text(encoding="utf-8"))
+          except json.JSONDecodeError as e:
+              sys.exit(f"❌ JSON HỎNG: {e}")
+
+          system_map = json.loads(SYSTEM_MAP.read_text(encoding="utf-8"))
+          if not system_map.get("files") or not system_map.get("edges"):
+              sys.exit("❌ system-map.json thiếu danh mục file hoặc liên kết.")
+          if "./data/manifests/system-map.json" not in version_data.get("files", {}):
+              sys.exit("❌ data-version.json chưa theo dõi system-map.json.")
+          if "./data/manifests/system-map.json" not in static_data.get("json_manifests", []):
+              sys.exit("❌ static-assets.json chưa đăng ký system-map.json.")
+
+          versioned_paths = set(version_data.get("files", {}))
+          map_paths = {
+              item.get("path") for item in system_map.get("files", [])
+              if isinstance(item, dict) and isinstance(item.get("path"), str)
+          }
+          system_map_path = "./data/manifests/system-map.json"
+          expected_map_paths = versioned_paths - {system_map_path}
+          missing_map_paths = sorted(expected_map_paths - map_paths)
+          if missing_map_paths:
+              sys.exit(f"❌ system-map.json thiếu file đang được data-version theo dõi: {missing_map_paths[:10]}")
+
+          revision_edges = {
+              edge.get("to", "").removeprefix("file:")
+              for edge in system_map.get("edges", [])
+              if isinstance(edge, dict)
+              and edge.get("relation") == "tracks-revision-of"
+              and isinstance(edge.get("to"), str)
+          }
+          missing_revision_edges = sorted(expected_map_paths - revision_edges)
+          if missing_revision_edges:
+              sys.exit(f"❌ system-map.json thiếu tracks-revision-of edges: {missing_revision_edges[:10]}")
+
+          REQUIRED_KEYS = ["root", "css", "js_core", "js_ai", "js_capabilities", "js_network", "json_data", "json_manifests", "assets"]
+          missing = [k for k in REQUIRED_KEYS if k not in static_data]
+          if missing:
+              sys.exit(f"❌ THIẾU KEY: {missing}")
+
+          for key in ["js_core", "js_ai", "js_capabilities", "root"]:
+              if not static_data[key]:
+                  sys.exit(f"❌ KEY '{key}' RỖNG")
+
+          # Regression test: js_ai phải chứa file trong /nlp/ và literary-engine.js
+          ai_files = " ".join(static_data["js_ai"])
+          if "/js/ai/nlp/" not in ai_files:
+              sys.exit("❌ REGRESSION: js_ai KHÔNG chứa file trong /js/ai/nlp/.")
+          if "/js/ai/validators/" not in ai_files:
+              sys.exit("❌ REGRESSION: js_ai KHÔNG chứa file trong /js/ai/validators/.")
+          if "insight-validator.js" not in ai_files:
+              sys.exit("❌ REGRESSION: js_ai KHÔNG chứa insight-validator.js.")
+          if "literary-engine.js" not in ai_files:
+              sys.exit("❌ REGRESSION: js_ai KHÔNG chứa literary-engine.js.")
+          if "./data/contemplative-prompts.json" not in static_data["json_data"]:
+              sys.exit("❌ REGRESSION: json_data KHÔNG chứa contemplative-prompts.json.")
+
+          if version_data.get("hashAlgorithm") != "git-blob-sha1" or not version_data.get("files"):
+              sys.exit("❌ data-version.json thiếu thuật toán hoặc danh sách revision.")
+          if "./data/manifests/static-assets.json" not in version_data["files"]:
+              sys.exit("❌ data-version.json chưa theo dõi static-assets.json.")
+
+          print("\n=== Tổng kết manifest ===")
+          for key in REQUIRED_KEYS:
+              print(f"  {key:<16} : {len(static_data[key]):>4} file")
+          print(f"\n✅ Manifest hợp lệ 100%.")
+          PY
+
+      - name: '8. Check for changes'
+        id: git-check
+        if: github.event.inputs.dry_run != 'true'
+        run: |
+          if [ -z "$(git status --porcelain -- "${{ env.STATIC_MANIFEST }}" "${{ env.DATA_VERSION_MANIFEST }}" data/manifests/system-map.json docs/repository-file-map.json)" ]; then
+            echo "changes=false" >> $GITHUB_OUTPUT
+          else
+            echo "changes=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: '9. Print diff'
+        if: |
+          github.event.inputs.dry_run != 'true' &&
+          steps.git-check.outputs.changes == 'true'
+        run: |
+          git diff --stat
+          git diff "${{ env.STATIC_MANIFEST }}" | head -n 80
+
+      - name: '10. Commit and Push'
+        if: |
+          github.event.inputs.dry_run != 'true' &&
+          steps.git-check.outputs.changes == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3 4 5; do
+            # Always regenerate from the latest main; never rebase stale generated hashes.
+            git fetch origin main
+            git reset --hard origin/main
+            python "${{ env.SCRIPT_PATH }}" --verbose
+            python tools/build_data_map.py
+            python "${{ env.SCRIPT_PATH }}" --verbose
+            python tools/build_data_map.py --check
+            python tools/build_repository_map.py --strict
+            python tools/build_repository_map.py --check --strict
+            python tools/validate_data.py
+            git add data/manifests/static-assets.json data/manifests/data-version.json data/manifests/system-map.json docs/repository-file-map.json
+            if git diff --cached --quiet; then
+              echo "Manifests are already up to date on latest main."
+              exit 0
+            fi
+            git commit -m "chore: auto-update Mộc capability and repository manifests"
+            if git push origin HEAD:main; then
+              echo "Manifest update pushed to main."
+              exit 0
+            fi
+            echo "Push attempt $attempt failed; regenerating from latest main."
+            sleep $((attempt * 2))
+          done
+          echo "Unable to push manifest update after five attempts."
+          exit 1
+
+      - name: '11. Summary'
+        if: always()
+        run: |
+          {
+            echo "## 🧾 Văn Đạo Manifest Update"
+            echo "| Hạng mục | Giá trị |"
+            echo "|---|---|"
+            echo "| Trạng thái | \`${{ job.status }}\` |"
+            echo "| Có thay đổi | \`${{ steps.git-check.outputs.changes || 'false' }}\` |"
+            echo "| Dry-run | \`${{ github.event.inputs.dry_run || 'false' }}\` |"
+          } >> $GITHUB_STEP_SUMMARY

@@ -1,0 +1,141 @@
+# =====================================================================
+# VĂN ĐẠO ENGINE - GITHUB ACTION: TỰ ĐỘNG TÁCH DỮ LIỆU TÁC GIẢ
+# Tên file: .github/workflows/auto-split-authors.yml
+# Tác giả: Văn Đạo
+# 
+# TRIẾT LÝ THIẾT KẾ (DESIGN PHILOSOPHY):
+# - Khiêm nhường: Chỉ thức giậy khi thực sự có "hạt giống" mới được gieo 
+#   (file data-tac-gia-master.json thay đổi).
+# - Kỷ luật: Xếp hàng (concurrency) để không dẫm đạp lên các bot khác 
+#   (tách tác phẩm, điền nội dung, deploy).
+# - Trung thực: Kiểm tra cú pháp và sự thay đổi trước khi commit, 
+#   không bao giờ tạo ra "commit rác".
+# - Bảo toàn nguồn: Luôn giữ file Master gốc; các file chi tiết và index được cập nhật riêng.
+# - Kiểm soát thay đổi: Phát hiện cả file đã sửa, đã xóa và file mới chưa được Git theo dõi.
+# =====================================================================
+
+name: Auto Split Authors Data
+
+# =====================================================================
+# 1. ĐIỀU KIỆN KÍCH HOẠT (TRIGGERS)
+# =====================================================================
+on:
+  push:
+    paths:
+      # Chỉ kích hoạt khi file Master Tác Giả này bị thay đổi.
+      # Việc giới hạn `paths` giúp tiết kiệm tài nguyên GitHub Actions,
+      # tránh việc bot chạy vô ích khi bạn chỉ sửa CSS hay JS.
+      - 'data/data-tac-gia-master.json'
+      
+  # Nút bấm chạy thủ công trên giao diện GitHub (Tab Actions) 
+  # để test bất cứ lúc nào mà không cần tạo file Master.
+  workflow_dispatch:
+
+# =====================================================================
+# 2. QUẢN LÝ XUNG ĐỘT (CONCURRENCY)
+# =====================================================================
+# Đảm bảo bot này không chạy cùng lúc với bot Tác Phẩm (auto-split-works)
+# hay bot Deploy. Mọi thứ phải xếp hàng chạy tuần tự để tránh lỗi Git Push.
+concurrency:
+  group: git-push-group
+  # Nếu bot đang chạy thì phải đợi nó chạy xong, không được hủy ngang.
+  # Việc hủy ngang có thể khiến dữ liệu bị tách dở dang (rác).
+  cancel-in-progress: false 
+
+# =====================================================================
+# 3. CÁC BƯỚC THỰC THI (JOBS)
+# =====================================================================
+jobs:
+  split-authors:
+    # Chạy trên máy ảo Ubuntu mới nhất của GitHub
+    runs-on: ubuntu-latest
+    
+    # KỶ LUẬT THỜI GIAN: Tự động hủy nếu chạy quá 10 phút.
+    # Script Python chỉ mất vài giây. Nếu quá 10 phút, chắc chắn có lỗi 
+    # (ví dụ: vòng lặp vô hạn hoặc file JSON quá khổng lồ).
+    timeout-minutes: 10
+    
+    # Cấp quyền cho bot được phép ghi (Commit) dữ liệu vào kho code
+    permissions:
+      contents: write
+      
+    steps:
+      # -----------------------------------------------------------------
+      # BƯỚC 1: LẤY CODE MỚI NHẤT TỪ KHO VỀ MÁY ẢO
+      # -----------------------------------------------------------------
+      - name: 1. Checkout code (Lấy code về)
+        uses: actions/checkout@v4
+        with:
+          # Lấy toàn bộ lịch sử commit (tránh lỗi shallow clone khi bot commit).
+          # Nếu không có fetch-depth: 0, bot có thể gặp lỗi "fatal: shallow update not allowed".
+          fetch-depth: 0 
+
+      # -----------------------------------------------------------------
+      # BƯỚC 2: CÀI ĐẶT MÔI TRƯỜNG PYTHON
+      # -----------------------------------------------------------------
+      - name: 2. Set up Python (Cài đặt Python)
+        uses: actions/setup-python@v5
+        with:
+          # Sử dụng Python 3.10 (ổn định và tương thích tốt nhất)
+          python-version: '3.10'
+
+      # -----------------------------------------------------------------
+      # BƯỚC 3: KIỂM TRA CÚ PHÁP PYTHON (LÁ CHẮN AN TOÀN)
+      # -----------------------------------------------------------------
+      # Nếu bạn sửa code Python và vô tình thiếu dấu ngoặc, bot sẽ chạy được 
+      # nửa chừng rồi crash. Việc kiểm tra cú pháp (py_compile) trước khi chạy 
+      # giúp phát hiện lỗi ngay lập tức, báo đỏ cho bạn biết mà sửa.
+      - name: 3. Check Python syntax (Kiểm tra cú pháp)
+        run: python -m py_compile tools/split_authors.py
+
+      # -----------------------------------------------------------------
+      # BƯỚC 4: CHẠY FILE PYTHON ĐỂ TÁCH DỮ LIỆU
+      # -----------------------------------------------------------------
+      - name: 4. Run split authors script (Chạy script tách tác giả)
+        # Gọi script để cập nhật file chi tiết và index; giữ nguyên file Master nguồn.
+        run: python tools/split_authors.py
+
+      # -----------------------------------------------------------------
+      # BƯỚC 5: GIỮ NGUYÊN FILE MASTER NGUỒN
+      # -----------------------------------------------------------------
+      - name: 5. Preserve master source (Không xóa dữ liệu gốc)
+        run: |
+          if [ -f data/data-tac-gia-master.json ]; then
+            echo "Master source is preserved: data/data-tac-gia-master.json"
+          else
+            echo "No master source exists; no source file was deleted."
+          fi
+
+      # -----------------------------------------------------------------
+      # BƯỚC 6: KIỂM TRA XEM CÓ SỰ THAY ĐỔI NÀO KHÔNG
+      # -----------------------------------------------------------------
+      - name: 6. Check for changes (Kiểm tra thay đổi)
+        id: git-check
+        # git diff không phát hiện file mới chưa được theo dõi; dùng status porcelain
+        # để bắt cả modified/deleted và untracked generated detail files.
+        run: |
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # -----------------------------------------------------------------
+      # BƯỚC 7: TỰ ĐỘNG COMMIT VÀ PUSH (CÓ CƠ CHẾ THỬ LẠI)
+      # -----------------------------------------------------------------
+      # Chỉ chạy bước này nếu Bước 6 báo có sự thay đổi (changes == 'true').
+      - name: 7. Commit and Push with Retry (Commit & Push)
+        if: steps.git-check.outputs.changes == 'true'
+        uses: EndBug/add-and-commit@v11
+        with:
+          # Tin nhắn commit. ĐÃ XÓA [skip ci] để bot deploy.yml có thể chạy ngay lập tức
+          # giúp đẩy các tác giả mới lên web cho người dùng đọc.
+          message: "chore: auto-split authors data and update index"
+          add: "data/tac-gia data/data-tac-gia.json"
+          
+          # Tự động thử lại 5 lần nếu việc Push bị lỗi do xung đột mạng hoặc Git lag.
+          # GitHub Pages đôi khi bị chậm, việc retry giúp tăng tỷ lệ thành công lên 99.9%.
+          push_attempts: 5 
+          
+          # Tác giả của commit tự động (hiển thị là GitHub Actions)
+          default_author: github_actions

@@ -1,0 +1,292 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { APP_DATA, STATE } from '../js/config.js';
+import { DataHub } from '../js/network/data-hub.js';
+import { VDSearchEngine } from '../js/search.js';
+
+test('DataHub RAG search retrieves author records by structured nationality, era and style metadata', () => {
+    const originalRecords = STATE.GLOBAL_RECORDS;
+    const originalIndex = STATE.GLOBAL_INDEX;
+    const originalAppAuthors = APP_DATA.AUTHOR_DATA;
+    const record = {
+        id: 'tac-gia-rag-metadata-fixture',
+        group: 'ky-tai',
+        data: {
+            title: 'Chân Dung Tác Giả: Tác giả thử nghiệm',
+            nationality: 'Việt Nam',
+            era: 'Thế kỷ 19',
+            style: ['Lãng mạn'],
+            desc: 'Hồ sơ thử nghiệm không nhắc lại các trường metadata.'
+        }
+    };
+    try {
+        STATE.GLOBAL_RECORDS = [record];
+        STATE.GLOBAL_INDEX = new Map([[record.id, record]]);
+        APP_DATA.AUTHOR_DATA = [];
+        assert.ok(DataHub.search('tác giả Việt Nam').some(item => item.id === record.id));
+        assert.ok(DataHub.search('tác giả thế kỷ 19').some(item => item.id === record.id));
+        assert.ok(DataHub.search('phong cách lãng mạn').some(item => item.id === record.id));
+    } finally {
+        STATE.GLOBAL_RECORDS = originalRecords;
+        STATE.GLOBAL_INDEX = originalIndex;
+        APP_DATA.AUTHOR_DATA = originalAppAuthors;
+        DataHub.clearCache();
+    }
+});
+
+
+test('DataHub delegates production ranking to the request-scoped Mộc Search adapter', () => {
+    const originalRecords = STATE.GLOBAL_RECORDS;
+    const originalIndex = STATE.GLOBAL_INDEX;
+    const record = {
+        id: 'moc-search-adapter-fixture',
+        group: 'tinh-hoa',
+        data: { title: 'Tìm kiếm qua Mộc', desc: 'Bản ghi kiểm tra adapter.' }
+    };
+    const calls = [];
+    const mocServices = {
+        search: {
+            search(query) {
+                calls.push(query);
+                return [{ id: record.id, group: record.group, score: 777 }];
+            }
+        }
+    };
+    try {
+        STATE.GLOBAL_RECORDS = [record];
+        STATE.GLOBAL_INDEX = new Map([[record.id, record]]);
+        DataHub.clearCache();
+        const results = DataHub.search('truy vấn adapter', { mocServices });
+        assert.deepEqual(calls, ['truy vấn adapter']);
+        assert.equal(results.length, 1);
+        assert.equal(results[0].id, record.id);
+        assert.equal(results[0].score, 777);
+    } finally {
+        STATE.GLOBAL_RECORDS = originalRecords;
+        STATE.GLOBAL_INDEX = originalIndex;
+        DataHub.clearCache();
+    }
+});
+
+
+test('DataHub author relations exclude disputed and unverified attributions', () => {
+    const originalRecords = STATE.GLOBAL_RECORDS;
+    const originalIndex = STATE.GLOBAL_INDEX;
+    const originalWorks = APP_DATA.WORKS_DATA;
+    const originalAuthors = APP_DATA.AUTHOR_DATA;
+    const author = { id: 'author-relation-a', group: 'ky-tai', data: { title: 'Tác giả A' } };
+    const confirmed = { id: 'work-relation-confirmed', group: 'tinh-hoa', data: { title: 'Tác phẩm đã xác nhận', author: 'Tác giả A', authorshipStatus: 'verified' } };
+    const disputed = { id: 'work-relation-disputed', group: 'tinh-hoa', data: { title: 'Tác phẩm tranh luận', author: 'Tác giả A', authorshipStatus: 'disputed' } };
+    const unverified = { id: 'work-relation-unverified', group: 'tinh-hoa', data: { title: 'Tác phẩm chưa xác minh', author: 'Tác giả A', authorshipStatus: 'unverified' } };
+    const records = [author, confirmed, disputed, unverified];
+    try {
+        STATE.GLOBAL_RECORDS = records;
+        STATE.GLOBAL_INDEX = new Map(records.map(record => [record.id, record]));
+        APP_DATA.AUTHOR_DATA = [{ id: author.id, title: 'Tác giả A' }];
+        APP_DATA.WORKS_DATA = [
+            { id: confirmed.id, title: 'Tác phẩm đã xác nhận', author: 'Tác giả A', authorshipStatus: 'verified' },
+            { id: disputed.id, title: 'Tác phẩm tranh luận', author: 'Tác giả A', authorshipStatus: 'disputed' },
+            { id: unverified.id, title: 'Tác phẩm chưa xác minh', author: 'Tác giả A', authorshipStatus: 'unverified' }
+        ];
+        DataHub.clearCache();
+        assert.deepEqual(DataHub.getWorksByAuthor('Tác giả A').map(item => item.id), [confirmed.id]);
+        assert.deepEqual(DataHub.getWorksByAuthor('Tác phẩm tranh luận'), []);
+        assert.deepEqual(DataHub.getWorksByAuthor('Tác phẩm tranh luận'), []);
+        assert.deepEqual(DataHub.getGraph(author.id).works.map(item => item.id), [confirmed.id]);
+        assert.equal(DataHub.getGraph(disputed.id).author, null);
+        assert.equal(DataHub.getGraph(unverified.id).author, null);
+    } finally {
+        STATE.GLOBAL_RECORDS = originalRecords;
+        STATE.GLOBAL_INDEX = originalIndex;
+        APP_DATA.WORKS_DATA = originalWorks;
+        APP_DATA.AUTHOR_DATA = originalAuthors;
+        DataHub.clearCache();
+    }
+});
+
+
+test('DataHub search normalizes whitespace in returned evidence excerpts', () => {
+    const originalRecords = STATE.GLOBAL_RECORDS;
+    const originalIndex = STATE.GLOBAL_INDEX;
+    const originalWorks = APP_DATA.WORKS_DATA;
+    const originalAuthors = APP_DATA.AUTHOR_DATA;
+    const record = {
+        id: 'work-whitespace',
+        group: 'tinh-hoa',
+        data: {
+            title: 'Tác phẩm khoảng trắng',
+            desc: 'Một   câu\n\n  có nhiều     khoảng trắng.'
+        }
+    };
+    try {
+        STATE.GLOBAL_RECORDS = [record];
+        STATE.GLOBAL_INDEX = new Map([[record.id, record]]);
+        APP_DATA.WORKS_DATA = [];
+        APP_DATA.AUTHOR_DATA = [];
+        DataHub.clearCache();
+        const result = DataHub.search('Tác phẩm khoảng trắng');
+        assert.equal(result.length, 1);
+        assert.equal(result[0].content, 'Một câu có nhiều khoảng trắng.');
+    } finally {
+        STATE.GLOBAL_RECORDS = originalRecords;
+        STATE.GLOBAL_INDEX = originalIndex;
+        APP_DATA.WORKS_DATA = originalWorks;
+        APP_DATA.AUTHOR_DATA = originalAuthors;
+        DataHub.clearCache();
+    }
+});
+
+
+test('DataHub hydrates the single VDSearchEngine ranking instead of maintaining a second search algorithm', () => {
+    const originalSearch = VDSearchEngine.search;
+    const originalRecords = STATE.GLOBAL_RECORDS;
+    const originalIndex = STATE.GLOBAL_INDEX;
+    const record = {
+        id: 'moc-search-single-source',
+        group: 'tinh-hoa',
+        data: {
+            title: 'Dấu chân Mộc',
+            author: 'Ngọc Thanh',
+            desc: 'Dữ liệu thử nghiệm cho hợp đồng tìm kiếm thống nhất.'
+        }
+    };
+    let receivedQuery = '';
+    try {
+        STATE.GLOBAL_RECORDS = [record];
+        STATE.GLOBAL_INDEX = new Map([[record.id, record]]);
+        DataHub.clearCache();
+        VDSearchEngine.search = query => {
+            receivedQuery = query;
+            return [{ id: record.id, group: record.group, score: 321 }];
+        };
+
+        const results = DataHub.search('Mộc và Ngọc Thanh');
+        assert.equal(receivedQuery, 'Mộc và Ngọc Thanh');
+        assert.equal(results.length, 1);
+        assert.equal(results[0].id, record.id);
+        assert.equal(results[0].score, 321);
+        assert.equal(results[0].title, 'Dấu chân Mộc');
+    } finally {
+        VDSearchEngine.search = originalSearch;
+        STATE.GLOBAL_RECORDS = originalRecords;
+        STATE.GLOBAL_INDEX = originalIndex;
+        DataHub.clearCache();
+    }
+});
+
+
+
+test('DataHub recommendation and relationship reads share authorship and bibliographic verification policy', () => {
+    const originalRecords = STATE.GLOBAL_RECORDS;
+    const originalIndex = STATE.GLOBAL_INDEX;
+    const originalWorks = APP_DATA.WORKS_DATA;
+    const originalAuthors = APP_DATA.AUTHOR_DATA;
+    const author = { id: 'author-policy-gate', group: 'ky-tai', data: { title: 'Tác giả kiểm thử' } };
+    const makeWork = (id, extra = {}) => ({
+        id,
+        group: 'tinh-hoa',
+        data: {
+            title: id,
+            author: 'Tác giả kiểm thử',
+            authorshipStatus: 'verified',
+            the_loai: ['Thơ'],
+            cam_xuc: ['trầm lắng'],
+            tags: ['thiên nhiên'],
+            ...extra
+        }
+    });
+    const verified = makeWork('work-policy-verified', { verificationStatus: 'verified' });
+    const disputed = makeWork('work-policy-disputed', {
+        authorshipStatus: 'disputed',
+        traditionalAttribution: 'Tác giả truyền thống'
+    });
+    const anonymous = makeWork('work-policy-anonymous', { authorshipStatus: 'anonymous' });
+    const coAuthored = makeWork('work-policy-co-authored', {
+        authorshipStatus: 'co-authored',
+        authors: ['Tác giả kiểm thử', 'Đồng tác giả B']
+    });
+    const pendingSource = makeWork('work-policy-needs-source', { verificationStatus: 'needs-source' });
+    const unreviewedSource = makeWork('work-policy-source-unreviewed', { verificationStatus: 'source-listed-unreviewed' });
+    const legacy = makeWork('work-policy-legacy', { verificationStatus: undefined });
+    delete legacy.data.verificationStatus;
+    const records = [author, verified, disputed, anonymous, coAuthored, pendingSource, unreviewedSource, legacy];
+
+    try {
+        STATE.GLOBAL_RECORDS = records;
+        STATE.GLOBAL_INDEX = new Map(records.map(record => [record.id, record]));
+        APP_DATA.AUTHOR_DATA = [{ id: author.id, title: 'Tác giả kiểm thử' }];
+        APP_DATA.WORKS_DATA = records.slice(1).map(record => ({ ...record.data, id: record.id }));
+        DataHub.clearCache();
+
+        const expectedDiscoverable = [verified.id, disputed.id, anonymous.id, coAuthored.id, legacy.id];
+        assert.deepEqual(
+            DataHub.getWorksByMood('trầm lắng').map(work => work.id),
+            expectedDiscoverable
+        );
+        assert.deepEqual(
+            DataHub.getWorksByTag('thiên nhiên').map(work => work.id),
+            expectedDiscoverable
+        );
+        assert.deepEqual(
+            DataHub.getWorksByGenre('Thơ').map(work => work.id),
+            expectedDiscoverable
+        );
+
+        // Author-work links require a confirmed authorship relation; disputed
+        // works remain discoverable elsewhere with qualified attribution.
+        assert.deepEqual(
+            DataHub.getWorksByAuthor('Tác giả kiểm thử').map(work => work.id),
+            [verified.id, legacy.id]
+        );
+        assert.deepEqual(
+            DataHub.getGraph(author.id).works.map(work => work.id),
+            [verified.id, legacy.id]
+        );
+        // Anonymous and co-authored works remain discoverable, but neither is
+        // represented as a verified single-author relationship.
+        assert.equal(DataHub.getGraph(anonymous.id).author, null);
+        assert.equal(DataHub.getGraph(coAuthored.id).author, null);
+        assert.deepEqual(DataHub.getWorksByAuthor(anonymous.id), []);
+        assert.deepEqual(DataHub.getWorksByAuthor(coAuthored.id), []);
+
+        // Related works keep disputed records discoverable, but do not present
+        // explicitly unverified bibliographic records as established works.
+        assert.deepEqual(
+            DataHub.getGraph(verified.id).relatedWorks.map(work => work.id),
+            [disputed.id, anonymous.id, coAuthored.id, legacy.id]
+        );
+        assert.equal(DataHub.getGraph(pendingSource.id).author, null);
+    } finally {
+        STATE.GLOBAL_RECORDS = originalRecords;
+        STATE.GLOBAL_INDEX = originalIndex;
+        APP_DATA.WORKS_DATA = originalWorks;
+        APP_DATA.AUTHOR_DATA = originalAuthors;
+        DataHub.clearCache();
+    }
+});
+
+test('DataHub getEntity rejects prototype-sensitive projection keys from metadata', async () => {
+    const originalRecords = STATE.GLOBAL_RECORDS;
+    const originalIndex = STATE.GLOBAL_INDEX;
+    const id = 'data-hub-prototype-field-fixture';
+    const data = JSON.parse('{"title":"Bản ghi an toàn","__proto__":{"polluted":"yes"},"constructor":{"prototype":{"polluted":"yes"}}}');
+    const record = { id, group: 'tinh-hoa', data };
+
+    try {
+        STATE.GLOBAL_RECORDS = [record];
+        STATE.GLOBAL_INDEX = new Map([[id, record]]);
+        DataHub.clearCache();
+
+        const result = await DataHub.getEntity(id, ['title', '__proto__', 'constructor', 'prototype']);
+        assert.equal(result.title, 'Bản ghi an toàn');
+        assert.equal(Object.getPrototypeOf(result), Object.prototype);
+        assert.equal(Object.hasOwn(result, '__proto__'), false);
+        assert.equal(Object.hasOwn(result, 'constructor'), false);
+        assert.equal(Object.hasOwn(result, 'prototype'), false);
+        assert.equal(Object.prototype.polluted, undefined);
+    } finally {
+        STATE.GLOBAL_RECORDS = originalRecords;
+        STATE.GLOBAL_INDEX = originalIndex;
+        DataHub.clearCache();
+    }
+});

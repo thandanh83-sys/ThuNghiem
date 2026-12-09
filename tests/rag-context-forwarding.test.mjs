@@ -1,0 +1,250 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { RagEngine } from '../js/runtime/rag-engine.js';
+import { DataHub } from '../js/network/data-hub.js';
+import { SmartInputParser } from '../js/ai/smart-input-parser.js';
+import { MocAI } from '../js/ai/moc-master.js';
+
+test('RAG passes resolved conversation context into Native Mộc', async () => {
+    const engine=new RagEngine();
+    engine.retrieve=async query=>({records:[{id:'work-a',title:'Truyện A',type:'tinh-hoa',data:{title:'Truyện A',desc:'Hồ sơ thử nghiệm.'}}]});
+    let received=null;
+    engine.moc={answer:(question,records,context)=>{received={question,records,context};return {
+        answer:'Truyện A [work-a]. Hồ sơ thử nghiệm.',source:'moc-native-grounded',meta:[],evidenceIds:['work-a']
+    };}};
+    const result=await engine.ask('Ý nghĩa nhan đề của tác phẩm này?',{
+        resolveConversationContext:()=>({retrievalQuery:'Truyện A Ý nghĩa nhan đề',targetEntity:{id:'work-a',name:'Truyện A'},conversationContext:'Follow-up'})
+    });
+    assert.equal(result.source,'moc-native-grounded');
+    assert.equal(received.context.targetEntity.id,'work-a');
+    assert.equal(received.question,'Ý nghĩa nhan đề của tác phẩm này?');
+});
+
+test('RAG prefers full metadata content over a short search excerpt', async () => {
+    const original = {
+        search: DataHub.search,
+        getMetadata: DataHub.getMetadata,
+        getDetail: DataHub.getDetail
+    };
+    DataHub.search = async () => [{
+        id: 'work-rag-content',
+        title: 'Truyện A',
+        type: 'tinh-hoa',
+        content: 'Đoạn mô tả ngắn.'
+    }];
+    DataHub.getMetadata = () => ({
+        data: { title: 'Truyện A', content: 'Toàn văn gốc đầy đủ để đối chiếu.' }
+    });
+    DataHub.getDetail = async () => ({});
+    try {
+        const result = await new RagEngine().retrieve('Truyện A');
+        assert.equal(result.records[0].content, 'Toàn văn gốc đầy đủ để đối chiếu.');
+    } finally {
+        Object.assign(DataHub, original);
+        DataHub.clearCache();
+    }
+});
+
+test('Production RAG delegates search, metadata and detail reads through the Mộc invocation gateway', async () => {
+    const calls = [];
+    const requestContext = MocAI.createRequestContext('RAG gateway fixture');
+    const engine = new RagEngine();
+    const records = [{
+        id: 'gateway-rag-work',
+        title: 'Tác phẩm qua cổng Mộc',
+        type: 'tinh-hoa',
+        content: 'Trích đoạn.'
+    }];
+    const invokeCapability = async (capabilityId, methodName, args, options) => {
+        calls.push({ capabilityId, methodName, args, options });
+        if (methodName === 'search') return records;
+        if (methodName === 'getMetadata') return {
+            id: args[0], group: 'tinh-hoa',
+            data: { title: 'Tác phẩm qua cổng Mộc', content: 'Toàn văn đối chiếu.' }
+        };
+        if (methodName === 'getDetail') return { content: 'Chi tiết đầy đủ.' };
+        throw new Error('Unexpected capability method: ' + methodName);
+    };
+    const result = await engine.retrieve('Tác phẩm qua cổng Mộc', {
+        requestContext, invokeCapability
+    });
+    assert.equal(result.records.length, 1);
+    assert.equal(result.records[0].content, 'Chi tiết đầy đủ.');
+    assert.deepEqual(calls.map(call => [call.capabilityId, call.methodName]), [
+        ['system:data-hub', 'search'],
+        ['system:data-hub', 'getMetadata'],
+        ['system:data-hub', 'getDetail']
+    ]);
+    assert.ok(calls.every(call => call.options.requestContext === requestContext));
+    assert.equal(calls[0].args[1].requestContext, requestContext,
+        'RAG must forward the request context into DataHub so it can invoke Search through Mộc');
+});
+
+test('RAG reports retrieval failures separately from an empty search result', async () => {
+    const originalSearch = DataHub.search;
+    DataHub.search = async () => { throw new Error('DataHub unavailable'); };
+    try {
+        const result = await new RagEngine().ask('Tra cứu Truyện A');
+        assert.equal(result.source, 'moc-rag-error');
+        assert.match(result.detail, /DataHub unavailable/);
+    } finally {
+        DataHub.search = originalSearch;
+    }
+});
+
+test('RagEngine.isQuestion reuses the intent already parsed by Mộc', () => {
+    const originalParse = SmartInputParser.parse;
+    SmartInputParser.parse = () => {
+        throw new Error('RAG must not parse the same request a second time.');
+    };
+    try {
+        assert.equal(RagEngine.isQuestion('Tác phẩm thời nhà Lê', {
+            intent: 'find-works-by-era',
+            isFactoid: false,
+            isDeepQuery: false
+        }), false);
+    } finally {
+        SmartInputParser.parse = originalParse;
+    }
+});
+
+
+test('RAG returns a cancelled result when the signal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let progressCalls = 0;
+    let tokenCalls = 0;
+    const result = await new RagEngine().ask('Câu hỏi đã bị hủy', {
+        signal: controller.signal,
+        onProgress: () => { progressCalls += 1; },
+        onToken: () => { tokenCalls += 1; }
+    });
+    assert.deepEqual(result, { answer: '', source: 'moc-rag-cancelled', meta: [] });
+    assert.equal(progressCalls, 0);
+    assert.equal(tokenCalls, 0);
+});
+
+test('RAG discards a retrieval result if cancellation occurs while DataHub search is pending', async () => {
+    const originalSearch = DataHub.search;
+    const controller = new AbortController();
+    let resolveSearch;
+    let answerCalls = 0;
+    let tokenCalls = 0;
+    DataHub.search = () => new Promise(resolve => { resolveSearch = resolve; });
+    const engine = new RagEngine();
+    engine.moc = { answer: () => { answerCalls += 1; return { answer: 'Không được phát câu trả lời cũ.' }; } };
+    try {
+        const pending = engine.ask('Câu hỏi đang truy xuất', {
+            signal: controller.signal,
+            onToken: () => { tokenCalls += 1; }
+        });
+        while (!resolveSearch) await new Promise(resolve => setImmediate(resolve));
+        controller.abort();
+        resolveSearch([{
+            id: 'cancelled-search-record',
+            title: 'Bản ghi thử',
+            type: 'work',
+            content: 'Nội dung đã truy xuất nhưng yêu cầu bị hủy.'
+        }]);
+        const result = await pending;
+        assert.deepEqual(result, { answer: '', source: 'moc-rag-cancelled', meta: [] });
+        assert.equal(answerCalls, 0, 'Native Mộc must not reason over a superseded retrieval');
+        assert.equal(tokenCalls, 0, 'Cancelled RAG must not emit an answer');
+    } finally {
+        DataHub.search = originalSearch;
+    }
+});
+
+test('RAG propagates cancellation from a pending detail fetch without emitting a partial answer', async () => {
+    const original = {
+        search: DataHub.search,
+        getMetadata: DataHub.getMetadata,
+        getDetail: DataHub.getDetail
+    };
+    const controller = new AbortController();
+    let signalDetailStarted;
+    const detailStarted = new Promise(resolve => { signalDetailStarted = resolve; });
+    let tokenCalls = 0;
+    DataHub.search = async () => [{
+        id: 'cancelled-detail-record',
+        title: 'Hồ sơ thử',
+        type: 'tinh-hoa',
+        content: 'Trích đoạn ngắn.'
+    }];
+    DataHub.getMetadata = () => ({
+        id: 'cancelled-detail-record',
+        group: 'tinh-hoa',
+        data: { title: 'Hồ sơ thử' }
+    });
+    DataHub.getDetail = (_id, { signal } = {}) => new Promise((resolve, reject) => {
+        signalDetailStarted();
+        const abort = () => reject(Object.assign(new Error('Detail fetch aborted.'), { name: 'AbortError' }));
+        if (signal?.aborted) abort();
+        else signal?.addEventListener('abort', abort, { once: true });
+    });
+    try {
+        const pending = new RagEngine().ask('Câu hỏi cần hồ sơ chi tiết', {
+            signal: controller.signal,
+            onToken: () => { tokenCalls += 1; }
+        });
+        await detailStarted;
+        controller.abort();
+        const result = await pending;
+        assert.deepEqual(result, { answer: '', source: 'moc-rag-cancelled', meta: [] });
+        assert.equal(tokenCalls, 0);
+    } finally {
+        Object.assign(DataHub, original);
+        DataHub.clearCache();
+    }
+});
+
+
+test('Mộc preserves the RAG cancellation result instead of normalizing it into an error answer', async () => {
+    const originalAsk = RagEngine.prototype.ask;
+    let calls = 0;
+    RagEngine.prototype.ask = async () => {
+        calls += 1;
+        return { answer: '', source: 'moc-rag-cancelled', meta: [] };
+    };
+    try {
+        const result = await MocAI.dispatch('Nguồn nào xác nhận thông tin về Truyện Kiều?');
+        assert.deepEqual(result, { answer: '', source: 'moc-rag-cancelled', meta: [] });
+        assert.equal(calls, 1, 'The source-verification request should use Mộc-owned RAG');
+    } finally {
+        RagEngine.prototype.ask = originalAsk;
+    }
+});
+
+test('Mộc returns cancellation when a RAG AbortError occurs', async () => {
+    const originalAsk = RagEngine.prototype.ask;
+    RagEngine.prototype.ask = async () => {
+        throw Object.assign(new Error('Request aborted.'), { name: 'AbortError' });
+    };
+    try {
+        const result = await MocAI.dispatch('Nguồn nào xác nhận thông tin về Truyện Kiều?');
+        assert.deepEqual(result, { answer: '', source: 'moc-rag-cancelled', meta: [] });
+    } finally {
+        RagEngine.prototype.ask = originalAsk;
+    }
+});
+
+
+test('Mộc stops an already-aborted request before parsing or invoking RAG', async () => {
+    const originalAsk = RagEngine.prototype.ask;
+    const controller = new AbortController();
+    controller.abort();
+    let calls = 0;
+    RagEngine.prototype.ask = async () => {
+        calls += 1;
+        return { answer: 'Không được chạy.', source: 'moc-native-grounded', meta: [] };
+    };
+    try {
+        const result = await MocAI.dispatch('Nguồn nào xác nhận thông tin về Truyện Kiều?', {
+            signal: controller.signal
+        });
+        assert.deepEqual(result, { answer: '', source: 'moc-rag-cancelled', meta: [] });
+        assert.equal(calls, 0, 'An already-aborted request must not start RAG');
+    } finally {
+        RagEngine.prototype.ask = originalAsk;
+    }
+});

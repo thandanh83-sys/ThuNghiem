@@ -1,0 +1,35 @@
+name: Audit Data Structure
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-data-main
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Check audit tool syntax
+        run: python -m py_compile tools/normalize_all.py tools/validate_data.py
+
+      - name: Run read-only detail structure audit
+        run: python tools/normalize_all.py
+
+      - name: Run read-only data integrity validation
+        run: python tools/validate_data.py
