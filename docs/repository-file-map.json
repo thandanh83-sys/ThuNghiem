@@ -28,7 +28,7 @@
     "dynamicRuntimePathConstruction": false
   },
   "summary": {
-    "fileCount": 395,
+    "fileCount": 398,
     "directoryCount": 28,
     "referenceEdgeCount": 849,
     "unresolvedStaticReferenceCount": 0,
@@ -42,7 +42,7 @@
       "documentation": 7,
       "experimental-runtime": 11,
       "generated-repository-map": 1,
-      "root-or-configuration": 9,
+      "root-or-configuration": 12,
       "styles": 5,
       "tests": 56
     },
@@ -63,12 +63,12 @@
       "owned-capability": 12,
       "public-interface": 2,
       "retrieval-index": 1,
-      "system-configuration": 7,
+      "system-configuration": 10,
       "system-maintenance": 9,
       "verification": 56,
       "web-bootstrap": 1
     },
-    "filesWithMocFootprint": 395
+    "filesWithMocFootprint": 398
   },
   "directories": [
     {
@@ -4947,6 +4947,34 @@
       "sha256": "cfa978a4a70361fecff54aa5d4e44e8fb248efedd9e64912360ba0cd8285e43e"
     },
     {
+      "id": "file:./metadata.json",
+      "path": "./metadata.json",
+      "category": "root-or-configuration",
+      "mocFootprint": {
+        "owner": "moc",
+        "role": "system-configuration",
+        "relation": "application-packaging-or-project-governance",
+        "runtime": "configuration"
+      },
+      "format": "json",
+      "bytes": 264,
+      "sha256": "13383208b24f80a5f9338b69690cb71ded11af6c23992b1b9d52faf27657e895"
+    },
+    {
+      "id": "file:./package.json",
+      "path": "./package.json",
+      "category": "root-or-configuration",
+      "mocFootprint": {
+        "owner": "moc",
+        "role": "system-configuration",
+        "relation": "application-packaging-or-project-governance",
+        "runtime": "configuration"
+      },
+      "format": "json",
+      "bytes": 210,
+      "sha256": "53424443e99aff00f728f281281165ae18653fb7d019e668d40e21ed18a4d09d"
+    },
+    {
       "id": "file:./requirements.txt",
       "path": "./requirements.txt",
       "category": "root-or-configuration",
@@ -4959,6 +4987,20 @@
       "format": "txt",
       "bytes": 14071,
       "sha256": "1ba9cb9eef7e79024a7e8e532a1296f7b850d9b03617bb9bbb039709c8b8d2f1"
+    },
+    {
+      "id": "file:./server.js",
+      "path": "./server.js",
+      "category": "root-or-configuration",
+      "mocFootprint": {
+        "owner": "moc",
+        "role": "system-configuration",
+        "relation": "application-packaging-or-project-governance",
+        "runtime": "configuration"
+      },
+      "format": "js",
+      "bytes": 547,
+      "sha256": "89943373bb6c7494cf0210f73a4b9523f1c9cb74183fc1404199414d45f99732"
     },
     {
       "id": "file:./sw.js",
